@@ -25,11 +25,15 @@
 namespace {
 
 constexpr wchar_t kAppName[] = L"whisky-yaagl-fps-unlock";
-constexpr wchar_t kVersion[] = L"0.1.1";
+constexpr wchar_t kVersion[] = L"0.1.2";
 constexpr DWORD kPollIntervalMs = 100;
 constexpr DWORD kStatusIntervalMs = 1000;
 constexpr DWORD kGameStartTimeoutMs = 10 * 60 * 1000;
 constexpr DWORD kOpenProcessRetryMs = 30 * 1000;
+constexpr DWORD kGameReadyTimeoutMs = 10 * 60 * 1000;
+constexpr DWORD kProcessSettleMs = 3000;
+constexpr DWORD kWindowSettleMs = 3000;
+constexpr DWORD kNoWindowFallbackMs = 30000;
 
 struct Options {
     std::wstring configPath;
@@ -355,6 +359,18 @@ bool IsProcessAlive(DWORD pid) {
 
     CloseHandle(snapshot);
     return found;
+}
+
+bool ProcessExited(HANDLE process, DWORD pid) {
+    const DWORD wait = WaitForSingleObject(process, 0);
+    return wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED ||
+           (wait == WAIT_FAILED && !IsProcessAlive(pid));
+}
+
+// During early startup the resolved slot still contains -1. Writing the
+// configured cap at that point can make the game abort with exit code 5.
+bool IsPlausibleFps(int value) {
+    return value > 0 && value <= 1000;
 }
 
 uintptr_t FindMainModuleBase(DWORD pid) {
@@ -699,6 +715,62 @@ int Run(const Options& options) {
         Sleep(500);
     }
 
+    const DWORD processFoundAt = GetTickCount();
+
+    // Do not even open the game process during its early startup. The game's
+    // protection notices a VM_WRITE handle while it is initializing and can
+    // terminate with exit code 5. Wait for its Unity window first; opening the
+    // process after the window has been stable is safe and matches attaching
+    // to an already-running game.
+    DWORD windowReadySince = 0;
+    DWORD lastPreOpenStatus = 0;
+    while (true) {
+        const Config config = ReadConfig(options.configPath);
+        if (!config.enabled) {
+            WriteStatus(options, "disabled", pid, 0, 0, "");
+            AppendLog(options, "disabled while waiting for game window");
+            return 0;
+        }
+
+        if (!IsProcessAlive(pid)) {
+            WriteStatus(options, "gameExited", pid, 0, 0, "");
+            AppendLog(options, "game process exited before its window appeared");
+            return 0;
+        }
+
+        HWND window = FindGameWindow(pid);
+        const bool windowVisible = window != nullptr && IsWindowVisible(window);
+        const DWORD now = GetTickCount();
+        if (windowVisible) {
+            if (windowReadySince == 0) {
+                windowReadySince = now;
+            }
+        } else {
+            windowReadySince = 0;
+        }
+
+        const bool windowReady =
+            windowVisible && now - windowReadySince >= kWindowSettleMs;
+        const bool fallbackReady = now - processFoundAt >= kNoWindowFallbackMs;
+        if (windowReady || fallbackReady) {
+            AppendLog(options, "game window is ready; opening process");
+            break;
+        }
+
+        if (now - processFoundAt > kGameReadyTimeoutMs) {
+            const std::string message = "timed out waiting for game window";
+            WriteStatus(options, "error", pid, 0, 0, message);
+            AppendLog(options, message);
+            return 1;
+        }
+
+        if (now - lastPreOpenStatus >= kStatusIntervalMs) {
+            WriteStatus(options, "waiting", pid, 0, 0, "waiting for game window");
+            lastPreOpenStatus = now;
+        }
+        Sleep(500);
+    }
+
     const DWORD openStarted = GetTickCount();
     HANDLE process = nullptr;
     while (true) {
@@ -746,6 +818,77 @@ int Run(const Options& options) {
         return 1;
     }
 
+    // Wait until the game has finished its early initialization. At this
+    // point the frame-rate slot is still -1 on a cold start; writing to it
+    // there makes Genshin exit with code 5. Require a plausible value and,
+    // when available, a visible Unity window that has been stable for a
+    // moment before attaching.
+    DWORD readySince = 0;
+    DWORD windowSince = 0;
+    DWORD lastWaitingStatus = 0;
+    while (true) {
+        const Config config = ReadConfig(options.configPath);
+        if (!config.enabled) {
+            WriteStatus(options, "disabled", pid, 0, 0, "");
+            AppendLog(options, "disabled while waiting for game to become ready");
+            CloseHandle(process);
+            return 0;
+        }
+
+        if (ProcessExited(process, pid)) {
+            WriteStatus(options, "gameExited", pid, 0, 0, "");
+            AppendLog(options, "game process exited before it became ready");
+            CloseHandle(process);
+            return 0;
+        }
+
+        int value = 0;
+        const bool valid =
+            ReadRemote(process, fpsAddress, &value, sizeof(value)) && IsPlausibleFps(value);
+        HWND window = FindGameWindow(pid);
+        const bool windowVisible = window != nullptr && IsWindowVisible(window);
+        const DWORD now = GetTickCount();
+
+        if (valid && now - processFoundAt >= kProcessSettleMs) {
+            if (readySince == 0) {
+                readySince = now;
+            }
+            if (windowVisible) {
+                if (windowSince == 0) {
+                    windowSince = now;
+                }
+            } else {
+                windowSince = 0;
+            }
+
+            const bool windowReady =
+                windowVisible && now - windowSince >= kWindowSettleMs;
+            const bool fallbackReady =
+                !windowVisible && now - readySince >= kNoWindowFallbackMs;
+            if (windowReady || fallbackReady) {
+                originalFps = value;
+                break;
+            }
+        } else {
+            readySince = 0;
+            windowSince = 0;
+        }
+
+        if (now - processFoundAt > kGameReadyTimeoutMs) {
+            const std::string message = "timed out waiting for game to finish loading";
+            WriteStatus(options, "error", pid, 0, 0, message);
+            AppendLog(options, message);
+            CloseHandle(process);
+            return 1;
+        }
+
+        if (now - lastWaitingStatus >= kStatusIntervalMs) {
+            WriteStatus(options, "waiting", pid, 0, 0, "waiting for game to finish loading");
+            lastWaitingStatus = now;
+        }
+        Sleep(500);
+    }
+
     AppendLog(
         options,
         "attached pid=" + std::to_string(pid) +
@@ -776,9 +919,7 @@ int Run(const Options& options) {
             return 0;
         }
 
-        const DWORD wait = WaitForSingleObject(process, 0);
-        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED ||
-            (wait == WAIT_FAILED && !IsProcessAlive(pid))) {
+        if (ProcessExited(process, pid)) {
             WriteStatus(options, "gameExited", pid, 0, originalFps, "");
             AppendLog(options, "game process exited");
             CloseHandle(process);

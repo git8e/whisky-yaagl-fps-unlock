@@ -7,6 +7,8 @@ The helper is deliberately small and has no UI:
 - Only works with `GenshinImpact.exe` and `YuanShen.exe`.
 - Starts only when the Whisky feature is enabled.
 - Waits for the game process if it is launched later.
+- Waits for the game window and a valid frame-rate value before opening the
+  process, so Genshin's early-startup protection is not disturbed.
 - Resolves the frame-rate address with the MIT-licensed pattern from
   [34736384/genshin-fps-unlock](https://github.com/34736384/genshin-fps-unlock).
 - Uses `OpenProcess` + `ReadProcessMemory` / `WriteProcessMemory`.
