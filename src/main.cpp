@@ -25,7 +25,7 @@
 namespace {
 
 constexpr wchar_t kAppName[] = L"whisky-yaagl-fps-unlock";
-constexpr wchar_t kVersion[] = L"0.1.0";
+constexpr wchar_t kVersion[] = L"0.1.1";
 constexpr DWORD kPollIntervalMs = 100;
 constexpr DWORD kStatusIntervalMs = 1000;
 constexpr DWORD kGameStartTimeoutMs = 10 * 60 * 1000;
@@ -335,6 +335,28 @@ DWORD FindGameProcess() {
     return result;
 }
 
+bool IsProcessAlive(DWORD pid) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (entry.th32ProcessID == pid) {
+                found = true;
+                break;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+
+    CloseHandle(snapshot);
+    return found;
+}
+
 uintptr_t FindMainModuleBase(DWORD pid) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snapshot != INVALID_HANDLE_VALUE) {
@@ -460,17 +482,22 @@ bool ResolveFpsAddress(
     }
 
     constexpr uint8_t pattern[] = {0xB9, 0x3C, 0x00, 0x00, 0x00, 0xE8};
-    const auto followBranch = [&](size_t offset, size_t& target) -> bool {
-        if (offset + 5 > data.size()) {
+    const auto followRemoteBranch = [&](uintptr_t instruction, uintptr_t& target, uint8_t& opcode) -> bool {
+        uint8_t code[5]{};
+        if (!ReadRemote(process, instruction, code, sizeof(code))) {
+            return false;
+        }
+        if (code[0] != 0xE8 && code[0] != 0xE9) {
             return false;
         }
         int32_t displacement = 0;
-        std::memcpy(&displacement, data.data() + offset + 1, sizeof(displacement));
-        const int64_t next = static_cast<int64_t>(offset) + 5 + displacement;
-        if (next < 0 || static_cast<size_t>(next) >= data.size()) {
+        std::memcpy(&displacement, code + 1, sizeof(displacement));
+        const int64_t next = static_cast<int64_t>(instruction) + 5 + displacement;
+        if (next <= 0) {
             return false;
         }
-        target = static_cast<size_t>(next);
+        target = static_cast<uintptr_t>(next);
+        opcode = code[0];
         return true;
     };
 
@@ -479,38 +506,50 @@ bool ResolveFpsAddress(
             continue;
         }
 
-        size_t branch = offset + 5;
-        if (branch >= data.size() || data[branch] != 0xE8) {
+        // The call target may live outside .il2cpp (for example in .text), so
+        // follow the branch chain through the remote process rather than
+        // restricting it to the scanned section.
+        const uintptr_t callInstruction = sectionBase + offset + 5;
+        uintptr_t first = 0;
+        uint8_t opcode = 0;
+        if (!followRemoteBranch(callInstruction, first, opcode) || opcode != 0xE8) {
             continue;
         }
 
-        size_t first = 0;
-        if (!followBranch(branch, first) || data[first] != 0xE9) {
+        uint8_t firstOpcode = 0;
+        if (!ReadRemote(process, first, &firstOpcode, 1) || firstOpcode != 0xE9) {
             continue;
         }
 
-        size_t rip = first;
+        uintptr_t rip = first;
         int guard = 0;
-        while (rip < data.size() && (data[rip] == 0xE8 || data[rip] == 0xE9)) {
-            size_t next = 0;
-            if (!followBranch(rip, next) || ++guard > 32) {
+        while (true) {
+            uint8_t byte = 0;
+            if (!ReadRemote(process, rip, &byte, 1) ||
+                (byte != 0xE8 && byte != 0xE9)) {
+                break;
+            }
+
+            uintptr_t next = 0;
+            if (!followRemoteBranch(rip, next, opcode) || ++guard > 32) {
                 break;
             }
             rip = next;
         }
 
-        if (rip + 6 > data.size()) {
+        uint8_t tail[6]{};
+        if (!ReadRemote(process, rip, tail, sizeof(tail))) {
             continue;
         }
 
         int32_t displacement = 0;
-        std::memcpy(&displacement, data.data() + rip + 2, sizeof(displacement));
+        std::memcpy(&displacement, tail + 2, sizeof(displacement));
         const int64_t targetOffset = static_cast<int64_t>(rip) + 6 + displacement;
         if (targetOffset < 0) {
             continue;
         }
 
-        const uintptr_t candidate = sectionBase + static_cast<uintptr_t>(targetOffset);
+        const uintptr_t candidate = static_cast<uintptr_t>(targetOffset);
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQueryEx(
                 process,
@@ -665,7 +704,7 @@ int Run(const Options& options) {
     while (true) {
         process = OpenProcess(
             PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
-                PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
             FALSE,
             pid);
         if (process != nullptr) {
@@ -737,7 +776,9 @@ int Run(const Options& options) {
             return 0;
         }
 
-        if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+        const DWORD wait = WaitForSingleObject(process, 0);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED ||
+            (wait == WAIT_FAILED && !IsProcessAlive(pid))) {
             WriteStatus(options, "gameExited", pid, 0, originalFps, "");
             AppendLog(options, "game process exited");
             CloseHandle(process);
