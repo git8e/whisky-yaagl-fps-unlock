@@ -25,7 +25,7 @@
 namespace {
 
 constexpr wchar_t kAppName[] = L"whisky-yaagl-fps-unlock";
-constexpr wchar_t kVersion[] = L"0.1.2";
+constexpr wchar_t kVersion[] = L"0.1.3";
 constexpr DWORD kPollIntervalMs = 100;
 constexpr DWORD kStatusIntervalMs = 1000;
 constexpr DWORD kGameStartTimeoutMs = 10 * 60 * 1000;
@@ -936,13 +936,26 @@ int Run(const Options& options) {
             }
         }
 
-        if (!WriteFps(process, fpsAddress, targetFps, error)) {
-            WriteStatus(options, "error", pid, lastWrittenFps, originalFps, error);
-            AppendLog(options, error);
-            CloseHandle(process);
-            return 1;
+        int currentFps = 0;
+        const bool readable = ReadRemote(process, fpsAddress, &currentFps, sizeof(currentFps));
+        const bool alreadyApplied = readable ? currentFps == targetFps : lastWrittenFps == targetFps;
+        if (alreadyApplied) {
+            lastWrittenFps = targetFps;
+        } else if (!WriteFps(process, fpsAddress, targetFps, error)) {
+            // Once the cap has been applied, the game may protect the slot
+            // and reject further writes. Do not turn a successful attach into
+            // an error just because a periodic write was blocked.
+            if (!readable && lastWrittenFps == targetFps) {
+                WriteStatus(options, "attached", pid, lastWrittenFps, originalFps, "");
+            } else {
+                WriteStatus(options, "error", pid, lastWrittenFps, originalFps, error);
+                AppendLog(options, error);
+                CloseHandle(process);
+                return 1;
+            }
+        } else {
+            lastWrittenFps = targetFps;
         }
-        lastWrittenFps = targetFps;
 
         const DWORD now = GetTickCount();
         if (lastStatusFps != targetFps || now - lastStatus >= kStatusIntervalMs) {
