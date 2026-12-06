@@ -11,7 +11,10 @@ The helper is deliberately small and has no UI:
   process, so Genshin's early-startup protection is not disturbed.
 - Resolves the frame-rate address with the MIT-licensed pattern from
   [34736384/genshin-fps-unlock](https://github.com/34736384/genshin-fps-unlock).
-- Uses `OpenProcess` + `ReadProcessMemory` / `WriteProcessMemory`.
+- Uses a short-lived read-only handle for address resolution, then closes it.
+- Opens a write-capable handle only for the instant of a write and closes it
+  immediately; no handle to the game process is kept open while it runs.
+- Writes only when the requested cap changes, not on every poll.
 - Restores the original value when the feature is disabled.
 - Writes status and errors to JSON/log files supplied by Whisky.
 

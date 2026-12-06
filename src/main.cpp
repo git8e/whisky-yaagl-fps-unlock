@@ -25,8 +25,8 @@
 namespace {
 
 constexpr wchar_t kAppName[] = L"whisky-yaagl-fps-unlock";
-constexpr wchar_t kVersion[] = L"0.1.3";
-constexpr DWORD kPollIntervalMs = 100;
+constexpr wchar_t kVersion[] = L"0.1.4";
+constexpr DWORD kPollIntervalMs = 250;
 constexpr DWORD kStatusIntervalMs = 1000;
 constexpr DWORD kGameStartTimeoutMs = 10 * 60 * 1000;
 constexpr DWORD kOpenProcessRetryMs = 30 * 1000;
@@ -600,19 +600,32 @@ bool ResolveFpsAddress(
     return false;
 }
 
-bool WriteFps(HANDLE process, uintptr_t address, int value, std::string& error) {
-    SIZE_T written = 0;
-    if (!WriteProcessMemory(
-            process,
-            reinterpret_cast<LPVOID>(address),
-            &value,
-            sizeof(value),
-            &written) ||
-        written != sizeof(value)) {
-        error = LastErrorText("WriteProcessMemory");
+// Open a write-capable handle only for the duration of the write. Genshin's
+// protection reacts to long-lived VM_WRITE handles, so the helper must never
+// keep one open while the game is running.
+bool WriteFps(DWORD pid, uintptr_t address, int value, std::string& error) {
+    HANDLE process = OpenProcess(
+        PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION,
+        FALSE,
+        pid);
+    if (process == nullptr) {
+        error = LastErrorText("OpenProcess(write)");
         return false;
     }
-    return true;
+
+    SIZE_T written = 0;
+    const bool ok = WriteProcessMemory(
+                        process,
+                        reinterpret_cast<LPVOID>(address),
+                        &value,
+                        sizeof(value),
+                        &written) != FALSE &&
+                    written == sizeof(value);
+    if (!ok) {
+        error = LastErrorText("WriteProcessMemory");
+    }
+    CloseHandle(process);
+    return ok;
 }
 
 HWND FindGameWindow(DWORD pid) {
@@ -717,11 +730,9 @@ int Run(const Options& options) {
 
     const DWORD processFoundAt = GetTickCount();
 
-    // Do not even open the game process during its early startup. The game's
-    // protection notices a VM_WRITE handle while it is initializing and can
-    // terminate with exit code 5. Wait for its Unity window first; opening the
-    // process after the window has been stable is safe and matches attaching
-    // to an already-running game.
+    // Do not touch the game process during its early startup. Wait for its
+    // Unity window first; attaching after the window has been stable matches
+    // attaching to an already-running game and avoids the exit-code-5 path.
     DWORD windowReadySince = 0;
     DWORD lastPreOpenStatus = 0;
     while (true) {
@@ -775,8 +786,8 @@ int Run(const Options& options) {
     HANDLE process = nullptr;
     while (true) {
         process = OpenProcess(
-            PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
-                PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            PROCESS_VM_READ | PROCESS_QUERY_INFORMATION |
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
             FALSE,
             pid);
         if (process != nullptr) {
@@ -899,30 +910,39 @@ int Run(const Options& options) {
                 return std::string(buffer);
             }());
 
+    // The scan and the ready check above need a readable handle, but the
+    // steady-state monitor does not. Close it before entering the world so
+    // the game never sees a long-lived handle to its process.
+    CloseHandle(process);
+    process = nullptr;
+
     HWND gameWindow = FindGameWindow(pid);
+    int displayedFps = originalFps;
+    int appliedFps = -1;
+    int lastFailedTarget = -1;
     int lastStatusFps = -1;
-    int lastWrittenFps = -1;
     DWORD lastStatus = 0;
     while (true) {
         const Config config = ReadConfig(options.configPath);
         if (!config.enabled) {
-            int current = originalFps;
-            ReadRemote(process, fpsAddress, &current, sizeof(current));
-            if (!WriteFps(process, fpsAddress, originalFps, error)) {
-                WriteStatus(options, "error", pid, current, originalFps, error);
-                AppendLog(options, error);
-            } else {
+            if (appliedFps < 0 || appliedFps == originalFps) {
+                WriteStatus(options, "disabled", pid, originalFps, originalFps, "");
+                AppendLog(options, "disabled without changing the frame-rate limit");
+                return 0;
+            }
+            if (WriteFps(pid, fpsAddress, originalFps, error)) {
                 WriteStatus(options, "disabled", pid, originalFps, originalFps, "");
                 AppendLog(options, "restored original frame-rate limit");
+            } else {
+                WriteStatus(options, "error", pid, appliedFps, originalFps, error);
+                AppendLog(options, error);
             }
-            CloseHandle(process);
             return 0;
         }
 
-        if (ProcessExited(process, pid)) {
+        if (!IsProcessAlive(pid)) {
             WriteStatus(options, "gameExited", pid, 0, originalFps, "");
             AppendLog(options, "game process exited");
-            CloseHandle(process);
             return 0;
         }
 
@@ -936,31 +956,39 @@ int Run(const Options& options) {
             }
         }
 
-        int currentFps = 0;
-        const bool readable = ReadRemote(process, fpsAddress, &currentFps, sizeof(currentFps));
-        const bool alreadyApplied = readable ? currentFps == targetFps : lastWrittenFps == targetFps;
-        if (alreadyApplied) {
-            lastWrittenFps = targetFps;
-        } else if (!WriteFps(process, fpsAddress, targetFps, error)) {
-            // Once the cap has been applied, the game may protect the slot
-            // and reject further writes. Do not turn a successful attach into
-            // an error just because a periodic write was blocked.
-            if (!readable && lastWrittenFps == targetFps) {
-                WriteStatus(options, "attached", pid, lastWrittenFps, originalFps, "");
-            } else {
-                WriteStatus(options, "error", pid, lastWrittenFps, originalFps, error);
+        if (appliedFps < 0 && targetFps == originalFps) {
+            // Nothing to do until the target actually differs from the
+            // value the game already uses.
+            appliedFps = originalFps;
+            displayedFps = originalFps;
+        } else if (targetFps != appliedFps) {
+            if (WriteFps(pid, fpsAddress, targetFps, error)) {
+                appliedFps = targetFps;
+                displayedFps = targetFps;
+                lastFailedTarget = -1;
+                AppendLog(
+                    options,
+                    "applied frame-rate limit " + std::to_string(targetFps) +
+                        " (original " + std::to_string(originalFps) + ")");
+            } else if (appliedFps < 0) {
+                // The first write is what makes the feature work. Report it
+                // instead of silently continuing with the original cap.
+                WriteStatus(options, "error", pid, 0, originalFps, error);
                 AppendLog(options, error);
-                CloseHandle(process);
                 return 1;
+            } else if (targetFps != lastFailedTarget) {
+                // A later live change (for example power save) may be
+                // rejected once the game protects the slot. Keep the value
+                // that is already applied and do not retry every poll.
+                lastFailedTarget = targetFps;
+                AppendLog(options, "could not update frame-rate limit: " + error);
             }
-        } else {
-            lastWrittenFps = targetFps;
         }
 
         const DWORD now = GetTickCount();
-        if (lastStatusFps != targetFps || now - lastStatus >= kStatusIntervalMs) {
-            WriteStatus(options, "attached", pid, targetFps, originalFps, "");
-            lastStatusFps = targetFps;
+        if (lastStatusFps != displayedFps || now - lastStatus >= kStatusIntervalMs) {
+            WriteStatus(options, "attached", pid, displayedFps, originalFps, "");
+            lastStatusFps = displayedFps;
             lastStatus = now;
         }
 
